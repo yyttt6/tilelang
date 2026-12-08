@@ -98,7 +98,7 @@ class PTOKernelAdapter(BaseKernelAdapter):
         self.wrapper.assign_pass_configs(pass_configs)
         self.wrapper.assign_host_module(host_mod)
         self.wrapper.assign_device_module(device_mod)
-        self.host_kernel_source = self.wrapper.wrap(device_kernel_source)
+        self.host_kernel_source = self.wrapper.wrap(device_kernel_source, tuple(self.dynamic_symbolic_map))
 
         source_wrapper = self.wrapper.source_wrapper
         self.lib_generator.update_lib_code(self.host_kernel_source)
