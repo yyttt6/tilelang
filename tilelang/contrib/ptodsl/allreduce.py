@@ -109,13 +109,12 @@ def redux_min(value):
     return _redux_integer_compat(pto.redux_min, value, with_signedness=True)
 
 
-def shuffle_bfly(value, offset):
-    raw_value = unwrap_surface_value(value)
-    if not IntegerType.isinstance(raw_value.type):
-        return pto.shuffle_bfly(value, offset)
-    signless_value = wrap_surface_value(_strip_integer_signedness(raw_value))
-    result = pto.shuffle_bfly(signless_value, offset)
-    return wrap_surface_value(_restore_integer_signedness(unwrap_surface_value(result), raw_value.type))
+def shuffle_idx(value, index, *, width=32):
+    return _redux_integer_compat(lambda v: pto.shuffle_idx(v, index, width=width), value, with_signedness=False)
+
+
+def shuffle_bfly(value, offset, *, width=32):
+    return _redux_integer_compat(lambda v: pto.shuffle_bfly(v, offset, width=width), value, with_signedness=False)
 
 
 # ── reducer dispatch tables ────────────────────────────────────────────────────

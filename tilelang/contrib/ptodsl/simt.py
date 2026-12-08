@@ -45,6 +45,41 @@ def vector_to_list(value: VecValue) -> list:
     return [_vector_lane(value, lane) for lane in range(value.size)]
 
 
+def log1p(value, dtype):
+    """Compensate for rounding in 1+x before evaluating the scalar logarithm."""
+    if isinstance(value, VecValue):
+        return vector_from_list(dtype, [log1p(lane, dtype) for lane in vector_to_list(value)])
+    x = pto.cast(value, pto.f32)
+    one = pto.const(1.0, dtype=pto.f32)
+    u = one + x
+    tiny = u == one
+    large = u == x
+    # log(u) * x/(u-1) restores the low bits lost in the addition. When
+    # u==x the logarithm alone suffices, including positive infinity.
+    numerator = pto.select(large, one, x)
+    denominator = pto.select(tiny, one, pto.select(large, one, u - one))
+    corrected = pto.log(u) * (numerator / denominator)
+    return pto.cast(pto.select(tiny, x, corrected), dtype)
+
+
+def tanh(value, dtype):
+    """Lower floating-point tanh using the arithmetic supported by PTOAS."""
+    if isinstance(value, VecValue):
+        return vector_from_list(dtype, [tanh(lane, dtype) for lane in vector_to_list(value)])
+    x = pto.cast(value, pto.f32)
+    magnitude = pto.absf(x)
+    near_zero = magnitude < 0.125
+    # The odd Taylor polynomial avoids cancellation at zero and preserves -0.
+    # At 1/8 its first omitted term is smaller than one float32 ulp.
+    small_x = pto.select(near_zero, x, pto.const(0.0, dtype=pto.f32))
+    z = small_x * small_x
+    small = small_x * (1.0 + z * (-1.0 / 3.0 + z * (2.0 / 15.0 - z * (17.0 / 315.0))))
+    decay = pto.exp(-2.0 * magnitude)
+    tail = (1.0 - decay) / (1.0 + decay)
+    signed_tail = pto.select(x < 0.0, -tail, tail)
+    return pto.cast(pto.select(near_zero, small, signed_tail), dtype)
+
+
 def store_vector_to_list(dst: list, offset: int, value: VecValue) -> None:
     """Store all lanes of a PTODSL vector into a Python-list local buffer."""
     for lane, scalar in enumerate(vector_to_list(value)):

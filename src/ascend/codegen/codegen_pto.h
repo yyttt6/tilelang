@@ -190,8 +190,6 @@ private:
                          const std::string &unit_flag_ctrl);
   std::string LocalVarID(const VarNode *var);
   bool IsLocalVarBuffer(const VarNode *var) const;
-  void EmitMixedEntrySnapshot(const VarNode *var);
-  void RestoreMixedSectionVariables(const SBlockNode *section);
   std::string PrintVmiAnnotationValue(const std::string &key,
                                       const ObjectRef &value);
   void PrintPtoVmiCall_(const CallNode *op, std::ostream &os);
@@ -265,7 +263,6 @@ private:
   // Mixed entry functions are Cube-capable overall, but loops authored in a
   // Vector section must use Python range so PTODSL can infer loop-carried SSA.
   bool in_mixed_vector_section_{false};
-  bool inside_mixed_section_{false};
   // AscendC exposes padding through a stateful register write followed by a
   // dataSelect GM->UB copy. PTODSL models the same operation as an inline
   // pad=(value, left, right) argument. Capture each setter into a unique SSA
@@ -293,10 +290,8 @@ private:
   // A physical Cube/Vector section owns its SSA definitions.  Keep a shadow
   // of each outer local.var captured by any section and restore it at every
   // section boundary so definitions cannot leak between sibling regions.
-  std::unordered_set<const VarNode *> mixed_captured_local_vars_;
   std::unordered_map<const SBlockNode *, std::unordered_set<const VarNode *>>
       mixed_external_vars_by_section_;
-  std::unordered_map<const VarNode *, std::string> mixed_entry_snapshot_ids_;
   // Pair-producing simd ops (vintlv/vdintlv/vld2) bind a tuple value; each
   // unpack via pair_get picks element 0 (low) or 1 (high). Maps the bound
   // VarNode to its (low, high) SSA name pair.

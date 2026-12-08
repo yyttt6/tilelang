@@ -64,6 +64,15 @@ def _mad_directions(source):
     return ["n_dir=True" in line for line in source.splitlines() if line.strip().startswith("pto.mad(")]
 
 
+def test_no_setter_uses_default_direction_in_loops_and_branches():
+    def body(flag, value, mad):
+        i = tirx.Var("i", "int32")
+        loop = tirx.For(i, 0, flag, tirx.ForKind.SERIAL, _if(i < value[0], mad(), mad()))
+        return [loop, mad()]
+
+    assert _mad_directions(_codegen(body)) == [False, False, False]
+
+
 def test_nested_guards_preserve_direction():
     def body(flag, value, mad):
         condition = tirx.And(flag > 0, flag < 10)

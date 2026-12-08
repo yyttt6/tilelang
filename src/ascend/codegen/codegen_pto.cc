@@ -1127,18 +1127,24 @@ public:
       std::unordered_map<Call, bool, ObjectPtrHash, ObjectPtrEqual>;
 
   static DirectionMap Analyze(const PrimFunc &func) {
-    bool has_mad = false;
+    // MAD starts in M direction. Without a setter, control flow cannot change
+    // the direction of any instruction, including instructions inside loops.
+    DirectionMap result;
+    bool has_setter = false;
     tirx::PostOrderVisit(func->body, [&](const ObjectRef &node) {
       if (const auto *call = node.as<CallNode>()) {
-        has_mad |= IsMad(call);
+        if (call->op.same_as(tl::ascend_set_mmad_direction()))
+          has_setter = true;
+        else if (IsMad(call))
+          result.emplace(GetRef<Call>(call), false);
       }
     });
-    if (!has_mad) {
-      return {};
-    }
+    if (result.empty() || !has_setter)
+      return result;
+
+    result.clear();
     PTOMmadDirectionAnalyzer analyzer;
     analyzer.VisitStmt(func->body, FromMask(kM));
-    DirectionMap result;
     for (const auto &[call, directions] : analyzer.mad_directions_) {
       ICHECK(directions == 0 || directions == kM || directions == kN)
           << "PTO MAD direction depends on control flow for " << call;
@@ -1437,7 +1443,6 @@ struct MixedSectionVariableInfo {
   using VarSet = std::unordered_set<const VarNode *>;
 
   std::unordered_map<const SBlockNode *, VarSet> external_vars_by_section;
-  VarSet captured_vars;
 };
 
 class MixedSectionLocalVarAnalyzer {
@@ -1692,10 +1697,9 @@ class MixedSectionLocalVarAnalyzer {
   class OuterAllocationChecker final
       : public StmtFunctor<VarSet(const Stmt &, VarSet)> {
   public:
-    OuterAllocationChecker(
-        const std::unordered_map<const SBlockNode *, VarSet> &section_vars,
-        VarSet *captured_vars)
-        : section_vars_(section_vars), captured_vars_(captured_vars) {}
+    explicit OuterAllocationChecker(
+        const std::unordered_map<const SBlockNode *, VarSet> &section_vars)
+        : section_vars_(section_vars) {}
 
   private:
     static VarSet Intersect(VarSet lhs, const VarSet &rhs) {
@@ -1785,7 +1789,6 @@ class MixedSectionLocalVarAnalyzer {
               << "Mixed-section local.var access is not dominated by an "
                  "outer allocation: "
               << var->name_hint;
-          captured_vars_->insert(var);
         }
         return defined;
       }
@@ -1808,7 +1811,6 @@ class MixedSectionLocalVarAnalyzer {
     }
 
     const std::unordered_map<const SBlockNode *, VarSet> &section_vars_;
-    VarSet *captured_vars_;
   };
 
 public:
@@ -1821,10 +1823,83 @@ public:
       result.external_vars_by_section.emplace(
           section, SectionFlowAnalyzer(section, collector.owners()).Analyze());
     }
-    OuterAllocationChecker checker(result.external_vars_by_section,
-                                   &result.captured_vars);
+    OuterAllocationChecker checker(result.external_vars_by_section);
     checker(body, VarSet{});
     return result;
+  }
+};
+
+// A mixed kernel has one physical instruction stream per core kind. Adjacent
+// unconditional role blocks can share that stream without changing per-core
+// program order or moving any cross-core signal or wait past another on the
+// same core. Keep common statements, bindings and region-local contracts
+// intact.
+class PTOPhysicalSectionCoalescer : public StmtMutator {
+public:
+  explicit PTOPhysicalSectionCoalescer(const MixedSectionVariableInfo &info)
+      : info_(info) {}
+
+private:
+  const MixedSectionVariableInfo &info_;
+
+  static bool IsRole(const SBlockNode *block) {
+    return block &&
+           (block->name_hint == "CUBE" || block->name_hint == "VECTOR");
+  }
+
+  Stmt VisitStmt_(const SBlockNode *op) final {
+    // The original section analyzer has already checked ownership of local.var.
+    if (IsRole(op))
+      return GetRef<SBlock>(op);
+    return StmtMutator::VisitStmt_(op);
+  }
+
+  Stmt VisitStmt_(const SeqStmtNode *op) final {
+    Stmt rewritten = StmtMutator::VisitStmt_(op);
+    const auto *seq = rewritten.as<SeqStmtNode>();
+    if (!seq)
+      return rewritten;
+    size_t first = 0;
+    while (first < seq->seq.size() && !IsRole(seq->seq[first].as<SBlockNode>()))
+      ++first;
+    if (seq->seq.size() - first <= 2)
+      return rewritten;
+
+    Array<Stmt> bodies[2];
+    SBlock prototype[2];
+    for (size_t i = first; i < seq->seq.size(); ++i) {
+      const auto *block = seq->seq[i].as<SBlockNode>();
+      if (!IsRole(block) || !block->iter_vars.empty() ||
+          !block->reads.empty() || !block->writes.empty() ||
+          !block->alloc_buffers.empty() || !block->match_buffers.empty() ||
+          block->init.defined() ||
+          !info_.external_vars_by_section.at(block).empty()) {
+        return rewritten;
+      }
+      int role = block->name_hint == "CUBE" ? 0 : 1;
+      if (!prototype[role].defined()) {
+        prototype[role] = GetRef<SBlock>(block);
+      } else if (!ffi::StructuralEqual()(prototype[role]->annotations,
+                                         block->annotations)) {
+        return rewritten;
+      }
+      bodies[role].push_back(block->body);
+    }
+    if (bodies[0].empty() || bodies[1].empty())
+      return rewritten;
+
+    Array<Stmt> result;
+    for (size_t i = 0; i < first; ++i)
+      result.push_back(seq->seq[i]);
+    int first_role =
+        seq->seq[first].as<SBlockNode>()->name_hint == "CUBE" ? 0 : 1;
+    for (int role : {first_role, 1 - first_role}) {
+      SBlock section = prototype[role];
+      if (bodies[role].size() > 1)
+        section.CopyOnWrite()->body = SeqStmt::Flatten(bodies[role]);
+      result.push_back(section);
+    }
+    return SeqStmt::Flatten(result);
   }
 };
 
@@ -1836,6 +1911,23 @@ bool UsesVar(const Stmt &body, const VarNode *target) {
     }
   });
   return found;
+}
+
+std::set<std::string> AssignedOuterScalarLocals(
+    const Stmt &body, const std::unordered_set<const VarNode *> &allocated,
+    const std::unordered_map<const VarNode *, std::string> &names) {
+  std::set<std::string> result;
+  tirx::PostOrderVisit(body, [&](const ObjectRef &node) {
+    const auto *store = node.as<BufferStoreNode>();
+    if (!store || store->buffer->dtype.is_vector() ||
+        store->buffer->dtype.is_handle())
+      return;
+    const VarNode *var = store->buffer->data.get();
+    auto name = names.find(var);
+    if (allocated.count(var) && name != names.end())
+      result.insert(name->second);
+  });
+  return result;
 }
 
 struct CopyPadState {
@@ -2139,9 +2231,7 @@ void CodeGenTileLangPTO::ResetFunctionState_() {
   local_var_buffers_.clear();
   current_unroll_factor_loop_var_ = Optional<Var>();
   current_unroll_factor_ = 0;
-  mixed_captured_local_vars_.clear();
   mixed_external_vars_by_section_.clear();
-  mixed_entry_snapshot_ids_.clear();
   loop_condition_snapshot_ids_.clear();
   simd_pair_vars_.clear();
   value_defs_.clear();
@@ -2151,7 +2241,6 @@ void CodeGenTileLangPTO::ResetFunctionState_() {
   gemm_zero_addr_emitted_ = false;
   inside_simtvf_body_ = false;
   in_mixed_vector_section_ = false;
-  inside_mixed_section_ = false;
   copy_pad_value_counter_ = 0;
   current_copy_pad_value_id_ = -1;
   current_copy_pad_value_dtype_ = DataType::Void();
@@ -2163,7 +2252,18 @@ void CodeGenTileLangPTO::ResetFunctionState_() {
 }
 
 void CodeGenTileLangPTO::AddFunction(const GlobalVar &gvar,
-                                     const PrimFunc &func) {
+                                     const PrimFunc &input) {
+  PrimFunc func = input;
+  const bool mixed = IsAscendMixedKernel(input);
+  MixedSectionVariableInfo mixed_info;
+  if (mixed) {
+    mixed_info = MixedSectionLocalVarAnalyzer::Analyze(input->body);
+    Stmt body = PTOPhysicalSectionCoalescer(mixed_info)(input->body);
+    if (!body.same_as(input->body)) {
+      func.CopyOnWrite()->body = std::move(body);
+      mixed_info = MixedSectionLocalVarAnalyzer::Analyze(func->body);
+    }
+  }
   RegisterFunction_(gvar, func);
   current_function_name_ = GetFunctionName_(gvar);
   InitFuncState_(func);
@@ -2204,11 +2304,8 @@ void CodeGenTileLangPTO::AddFunction(const GlobalVar &gvar,
   current_function_has_gemm_ =
       func_has_gemm_l1 || func_has_blockscaled_gemm_l1 || HasAscendMad(func);
   current_function_is_cube_ = IsAscendCubeKernel(func);
-  current_function_is_mixed_ = IsAscendMixedKernel(func);
+  current_function_is_mixed_ = mixed;
   if (current_function_is_mixed_) {
-    MixedSectionVariableInfo mixed_info =
-        MixedSectionLocalVarAnalyzer::Analyze(func->body);
-    mixed_captured_local_vars_ = std::move(mixed_info.captured_vars);
     mixed_external_vars_by_section_ =
         std::move(mixed_info.external_vars_by_section);
   }
@@ -2806,7 +2903,6 @@ void CodeGenTileLangPTO::EmitScalarStore(const BufferNode *buffer,
 
   if (scope == "local.var") {
     stream << GetVarID(buffer->data.get()) << " = " << value << "\n";
-    EmitMixedEntrySnapshot(buffer->data.get());
     return;
   }
 
@@ -2873,7 +2969,7 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(const Buffer &buffer,
     stream << vid << " = pto.vmi.vreg(" << dtype.lanes() << ", "
            << DataTypeName(dtype.element_of()) << ")\n";
     RegisterHandleType_(buffer->data.get(), dtype);
-    EmitMixedEntrySnapshot(buffer->data.get());
+
     return;
   }
   if (dtype.lanes() > 1) {
@@ -2892,7 +2988,7 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(const Buffer &buffer,
              << DataTypeName(dtype.element_of()) << ")\n";
     }
     RegisterHandleType_(buffer->data.get(), dtype);
-    EmitMixedEntrySnapshot(buffer->data.get());
+
     return;
   }
   if (current_function_has_gemm_) {
@@ -2905,7 +3001,6 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(const Buffer &buffer,
              << ", dtype=" << DataTypeName(dtype) << ")\n";
     }
     RegisterHandleType_(buffer->data.get(), buffer->dtype);
-    EmitMixedEntrySnapshot(buffer->data.get());
     return;
   }
   // Wide vector SSA; scalar values stay as PTO surface values.
@@ -2917,7 +3012,6 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(const Buffer &buffer,
   } else {
     LOG(FATAL) << "Unsupported PTO local.var dtype: " << dtype;
   }
-  EmitMixedEntrySnapshot(buffer->data.get());
   RegisterHandleType_(buffer->data.get(), buffer->dtype);
 }
 
@@ -3419,9 +3513,10 @@ void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToUb(const CallNode *op) {
   ICHECK(!has_const_n_size || !has_const_dst_stride ||
          dst_stride_const >= n_size_const)
       << "PTO L0C->UB MTE destination stride must be at least n_size";
-  ICHECK(!has_const_n_size || !has_const_src_stride ||
-         src_stride_const >= n_size_const)
-      << "PTO L0C->UB MTE source stride must be at least n_size";
+  // L0C is NZ: the pitch between column fractals spans M rows.
+  ICHECK(!has_const_m_size || !has_const_src_stride ||
+         src_stride_const >= m_size_const)
+      << "PTO L0C->UB MTE source stride must be at least m_size";
 
   int64_t dual_dst_ctl = require_const(7, "dual_dst_ctl");
   ICHECK(dual_dst_ctl == 0 || dual_dst_ctl == 1 || dual_dst_ctl == 2)
@@ -3641,46 +3736,6 @@ std::string CodeGenTileLangPTO::LocalVarID(const VarNode *var) {
 
 bool CodeGenTileLangPTO::IsLocalVarBuffer(const VarNode *var) const {
   return local_var_buffers_.count(var) != 0;
-}
-
-void CodeGenTileLangPTO::EmitMixedEntrySnapshot(const VarNode *var) {
-  if (!current_function_is_mixed_ || inside_mixed_section_ ||
-      !mixed_captured_local_vars_.count(var)) {
-    return;
-  }
-
-  std::string value_id = LocalVarID(var);
-  auto snapshot = mixed_entry_snapshot_ids_.find(var);
-  if (snapshot == mixed_entry_snapshot_ids_.end()) {
-    std::string snapshot_id =
-        name_supply_->FreshName("tl_mixed_entry_" + value_id, false);
-    snapshot = mixed_entry_snapshot_ids_.emplace(var, snapshot_id).first;
-  }
-  PrintIndent();
-  stream << snapshot->second << " = " << value_id << "\n";
-}
-
-void CodeGenTileLangPTO::RestoreMixedSectionVariables(
-    const SBlockNode *section) {
-  auto section_vars = mixed_external_vars_by_section_.find(section);
-  ICHECK(section_vars != mixed_external_vars_by_section_.end())
-      << "Missing mixed-section variable analysis for " << section->name_hint;
-
-  std::vector<std::pair<std::string, std::string>> restores;
-  restores.reserve(section_vars->second.size());
-  for (const VarNode *var : section_vars->second) {
-    auto snapshot = mixed_entry_snapshot_ids_.find(var);
-    ICHECK(snapshot != mixed_entry_snapshot_ids_.end())
-        << "Mixed-section local.var is used before its outer allocation is "
-           "emitted: "
-        << var->name_hint;
-    restores.emplace_back(LocalVarID(var), snapshot->second);
-  }
-  std::sort(restores.begin(), restores.end());
-  for (const auto &[value_id, snapshot_id] : restores) {
-    PrintIndent();
-    stream << value_id << " = " << snapshot_id << "\n";
-  }
 }
 
 bool CodeGenTileLangPTO::IsVmiLocalRegisterBuffer(
@@ -4746,9 +4801,9 @@ void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToGm(const CallNode *op) {
       << "PTO L0C-to-GM expects constant unit_flag_ctrl";
   int64_t quant_pre = 0;
   ICHECK(TryGetConstInt(op->args[10], &quant_pre) &&
-         (quant_pre == 0 || quant_pre == 16))
-      << "PTO L0C-to-GM currently supports quant_pre 0 (no conversion) or "
-         "16 (float32-to-bfloat16), got "
+         (quant_pre == 0 || quant_pre == 1 || quant_pre == 16))
+      << "PTO L0C-to-GM currently supports quant_pre 0 (no conversion), "
+         "1 (float32-to-float16), or 16 (float32-to-bfloat16), got "
       << op->args[10];
 
   auto check_const = [&](size_t index, int64_t expected, const char *name) {
@@ -4780,7 +4835,9 @@ void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToGm(const CallNode *op) {
   if (unit_flag_ctrl != 0) {
     stream << ", unit_flag=" << AccStoreUnitFlagArg(unit_flag_ctrl);
   }
-  if (quant_pre == 16) {
+  if (quant_pre == 1) {
+    stream << ", pre_quant=(pto.f16(1.0), \"f32_f16\")";
+  } else if (quant_pre == 16) {
     stream << ", pre_quant=(pto.bf16(1.0), \"f32_bf16\")";
   }
   stream << ", layout=\"nz2nd\")\n";
@@ -4858,6 +4915,16 @@ void CodeGenTileLangPTO::EmitAscendNd2NzScatter(const CallNode *op) {
 
   int num_passes =
       static_cast<int>((cols + vl_elems - 1) / vl_elems); // ceil division
+  if (rows <= 0 || num_passes <= 0)
+    return;
+  // The row loads, masks and scatter stores use vector-local SSA values.
+  // Keep the generated sequence in one VF, reusing an authored VF if present.
+  int vector_scope = -1;
+  if (simdvf_nesting_depth_ == 0) {
+    PrintIndent();
+    stream << "with pto.vecscope():\n";
+    vector_scope = BeginScope();
+  }
   for (int pass = 0; pass < num_passes; ++pass) {
     int remaining = static_cast<int>(cols - pass * vl_elems);
     int elems_this_pass = std::min(remaining, vl_elems);
@@ -4898,6 +4965,8 @@ void CodeGenTileLangPTO::EmitAscendNd2NzScatter(const CallNode *op) {
              << mask_fn << ")\n";
     }
   }
+  if (vector_scope >= 0)
+    EndScope(vector_scope);
 }
 
 std::string CodeGenTileLangPTO::EmitAllReduceExpr_(const std::string &func_name,
@@ -5836,19 +5905,28 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
   const bool is_shift_right = op->op.same_as(builtin::shift_right());
   if (is_shift_left || is_shift_right) {
     const char *shift_name = is_shift_left ? "shift_left" : "shift_right";
-    int64_t shift = 0;
-    ICHECK(TryGetConstInt(op->args[1], &shift) && shift >= 0)
-        << "PTO codegen only supports constant non-negative " << shift_name;
     DataType dtype = op->args[0].dtype();
     ICHECK(dtype.is_scalar() && (dtype.is_int() || dtype.is_uint()))
         << "PTO " << shift_name << " expects a scalar integer operand, got "
         << dtype;
-    ICHECK_LT(shift, dtype.bits())
-        << "PTO " << shift_name << " amount " << shift
-        << " must be smaller than operand bit width " << dtype.bits();
-
+    PrimExpr amount = op->args[1];
+    DataType amount_dtype = amount.dtype();
+    ICHECK(amount_dtype.is_scalar() &&
+           (amount_dtype.is_int() || amount_dtype.is_uint()))
+        << "PTO " << shift_name
+        << " expects a scalar integer shift amount, got " << amount_dtype;
+    int64_t shift = 0;
+    if (TryGetConstInt(amount, &shift)) {
+      ICHECK_GE(shift, 0) << "PTO " << shift_name
+                          << " amount must be non-negative";
+      ICHECK_LT(shift, dtype.bits())
+          << "PTO " << shift_name << " amount " << shift
+          << " must be smaller than operand bit width " << dtype.bits();
+      amount = IntImm(amount_dtype, shift);
+    }
+    // PTODSL scalar shifts accept a runtime integer value as the count.
     PrintBinaryExpr_(is_shift_left ? "<<" : ">>", op->dtype, op->args[0],
-                     IntImm(op->args[1].dtype(), shift), os);
+                     amount, os);
     return;
   }
 
@@ -5858,6 +5936,33 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
     // TODO: Support more scalar ops, ref:
     // src/ascend/codegen/intrin_rule_ascend.cc
     std::string func_name = Downcast<StringImm>(op->args[0])->value;
+    if (func_name == "asc_shfl" || func_name == "asc_shfl_xor") {
+      ICHECK(inside_simtvf_body_ &&
+             (op->args.size() == 3 || op->args.size() == 4))
+          << "PTO " << func_name
+          << " requires a SIMT lane value, an index or mask, and optional "
+             "width";
+      DataType dtype = op->args[1].dtype();
+      ICHECK(op->dtype == dtype && dtype.is_scalar() && dtype.bits() == 32 &&
+             (dtype.is_float() || dtype.is_int() || dtype.is_uint()))
+          << "PTO " << func_name << " expects a scalar f32, i32 or u32 payload";
+      DataType index_dtype = op->args[2].dtype();
+      ICHECK(index_dtype.is_scalar() && index_dtype.is_int() &&
+             index_dtype.bits() == 32)
+          << "PTO " << func_name << " expects a scalar i32 lane index or mask";
+      int64_t width = 32; // dav-3510 warpSize in the Ascend SIMT API.
+      if (op->args.size() == 4) {
+        ICHECK(TryGetConstInt(op->args[3], &width) &&
+               (width == 16 || width == 32))
+            << "PTO " << func_name
+            << " supports constant shuffle width 16 or 32";
+      }
+      os << (func_name == "asc_shfl" ? "tl.shuffle_idx(" : "tl.shuffle_bfly(")
+         << "tl.wrap_const(" << PrintExpr_(op->args[1]) << ", "
+         << ScalarType(dtype) << "), " << PrintExpr_(op->args[2])
+         << ", width=" << width << ")";
+      return;
+    }
     if (op->args.size() == 2U &&
         TryEmitUnaryMath_(func_name, op->args[1], os)) {
       return;
@@ -6176,7 +6281,10 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
       ICHECK_EQ(source_dtype.bits(), target_dtype.bits())
           << "PTO scalar reinterpret requires equal bit widths, got source "
           << source_dtype << " and target " << target_dtype;
-      os << "pto.bitcast(" << value << ", " << ScalarType(target_dtype) << ")";
+      // PTODSL needs a traced source value to know which bits to reinterpret.
+      os << "pto.bitcast(tl.wrap_const(" << value << ", "
+         << ScalarType(source_dtype) << "), " << ScalarType(target_dtype)
+         << ")";
     }
     return;
   }
@@ -7219,14 +7327,28 @@ void CodeGenTileLangPTO::VisitExpr_(const CastNode *op,
     ICHECK(inside_simtvf_body_)
         << "PTO FP8 cast is currently supported only inside SIMT, got " << from
         << " -> " << to;
-    if (from.is_float() && from.bits() == 32 && from.lanes() == 2 && to_fp8) {
+    if (IsFloat32Pair(from) && to_fp8) {
       os << "pto.cast(";
       PrintExpr_(op->value, os);
       os << ", " << FP8TypeName(to) << ", rounding=\"r\", saturation=\"sat\")";
       return;
     }
-    LOG(FATAL) << "PTO SIMT FP8 cast currently supports float32x2 to "
-                  "float8_e4m3fnx2/float8_e5m2x2 only, got "
+    const bool to_f16_pair = to == DataType::Float(16, 2);
+    if (from_fp8 && (IsFloat32Pair(to) || to_f16_pair)) {
+      // A5 widens packed FP8 exactly to FP32. Use that instruction before
+      // converting to FP16, as in the Ascend C packed conversion.
+      std::string widened = "pto.cast(" + PrintExpr_(op->value) +
+                            ", pto.f32, rounding=\"r\", saturation=\"nosat\")";
+      if (to_f16_pair) {
+        os << "pto.cast(" << widened
+           << ", pto.f16, rounding=\"r\", saturation=\"nosat\")";
+      } else {
+        os << widened;
+      }
+      return;
+    }
+    LOG(FATAL) << "PTO SIMT supports packed FP8 conversions from float32x2 "
+                  "to FP8x2 and from FP8x2 to float32x2 or float16x2, got "
                << from << " -> " << to;
   }
 
@@ -7488,12 +7610,16 @@ bool CodeGenTileLangPTO::TryEmitUnaryMath_(const std::string &name,
   struct UnaryMathForm {
     const char *function;
     bool reciprocal; // emit (1.0 / fn(x)) instead of fn(x)
+    bool takes_element_type = false;
   };
   static const std::unordered_map<std::string, UnaryMathForm> kForms = {
       {"expf", {"pto.exp(", false}},
       {"tirx.exp", {"pto.exp(", false}},
       {"logf", {"pto.log(", false}},
       {"tirx.log", {"pto.log(", false}},
+      {"log1p", {"tl.log1p(", false, true}},
+      {"log1pf", {"tl.log1p(", false, true}},
+      {"tirx.log1p", {"tl.log1p(", false, true}},
       {"sqrt", {"pto.sqrt(", false}},
       {"sqrtf", {"pto.sqrt(", false}},
       {"tirx.sqrt", {"pto.sqrt(", false}},
@@ -7502,12 +7628,17 @@ bool CodeGenTileLangPTO::TryEmitUnaryMath_(const std::string &name,
       {"tirx.rsqrt", {"pto.sqrt(", true}},
       {"fabsf", {"pto.absf(", false}},
       {"tirx.fabs", {"pto.absf(", false}},
+      {"tanh", {"tl.tanh(", false, true}},
+      {"tanhf", {"tl.tanh(", false, true}},
+      {"tirx.tanh", {"tl.tanh(", false, true}},
       // f16 extern names produced by AscendMath (intrin_rule_ascend.cc).
       {"hexp", {"pto.exp(", false}},
       {"hfabs", {"pto.absf(", false}},
       {"hlog", {"pto.log(", false}},
+      {"hlog1p", {"tl.log1p(", false, true}},
       {"hsqrt", {"pto.sqrt(", false}},
       {"hrsqrt", {"pto.sqrt(", true}},
+      {"htanh", {"tl.tanh(", false, true}},
   };
   auto it = kForms.find(name);
   if (it == kForms.end()) {
@@ -7527,6 +7658,11 @@ bool CodeGenTileLangPTO::TryEmitUnaryMath_(const std::string &name,
   }
   const UnaryMathForm &form = it->second;
   std::string value = PrintExpr_(arg);
+  if (form.takes_element_type) {
+    os << form.function << value << ", " << ScalarType(dtype.element_of())
+       << ")";
+    return true;
+  }
   // PTO's packed unary micro-ops omit f32x2. Scalarize these operations just
   // like min/max above so PTOAS receives only supported scalar f32 ops.
   if (inside_simtvf_body_ && IsFloat32Pair(dtype)) {
@@ -7696,9 +7832,8 @@ void CodeGenTileLangPTO::VisitExpr_(const BroadcastNode *op,
                                     std::ostream &os) { // NOLINT(*)
   DataType elem_dtype = op->value.dtype();
   ICHECK(elem_dtype.is_float16() || IsFloat32(elem_dtype) ||
-         elem_dtype.is_bfloat16())
-      << "PTO vector broadcast currently supports f16, f32, and bf16 only, got "
-      << elem_dtype;
+         elem_dtype.is_bfloat16() || IsInteger32(elem_dtype))
+      << "Unsupported PTO vector broadcast element type: " << elem_dtype;
   std::string value = PrintExpr_(op->value);
   os << "pto.Vec(" << DataTypeName(elem_dtype) << ", " << op->dtype.lanes()
      << ", init=" << value << ")";
@@ -8000,6 +8135,9 @@ void CodeGenTileLangPTO::VisitStmt_(const AttrStmtNode *op) {
       return;
     }
 
+    // AssignCore can reuse an IterVar in sibling AIV regions. Its emitted
+    // name belongs to this thread_extent, including nested bindings.
+    auto outer_binding = var_idmap_.extract(iv->var.get());
     std::string vid = AllocVarID(iv->var.get());
     std::string thread_value;
     if (iv->thread_tag == "cthread") {
@@ -8016,6 +8154,8 @@ void CodeGenTileLangPTO::VisitStmt_(const AttrStmtNode *op) {
     PrintIndent();
     stream << vid << " = " << thread_value << "\n";
     VisitStmt(op->body);
+    var_idmap_.erase(iv->var.get());
+    var_idmap_.insert(std::move(outer_binding));
     return;
   }
 
@@ -8214,6 +8354,16 @@ void CodeGenTileLangPTO::VisitStmt_(const ForNode *op) {
     PrintIndent();
     stream << vid << " = pto.cast(" << range_vid << ", "
            << ScalarType(op->loop_var.dtype()) << ")\n";
+    if (inside_simtvf_body_ && !local_var_buffers_.empty()) {
+      // A mutable scalar in scope on loop entry retains its incoming value on
+      // the zero-trip path. Make that binding visible to PTODSL's for/carry
+      // analysis even when the first authored store overwrites the old value.
+      for (const auto &name : AssignedOuterScalarLocals(
+               op->body, local_var_buffers_, var_idmap_)) {
+        PrintIndent();
+        stream << name << " = " << name << "\n";
+      }
+    }
   }
   ++native_loop_depth_;
   PrintStmt_(op->body);
@@ -8323,18 +8473,26 @@ void CodeGenTileLangPTO::VisitStmt_(const SBlockNode *op) {
         vector_count = count->value;
       }
     }
-    // Physical sections are independent SSA regions.  Restore all captured
-    // outer local.var bindings both before and after a section so neither a
-    // sibling section nor ordinary outer code can observe section-local SSA.
-    RestoreMixedSectionVariables(op);
+    // Capture at the section boundary. Updating a shadow on every outer
+    // store would create a last-iteration-only result in PTODSL loops.
+    std::vector<std::string> external_names;
+    for (const VarNode *var : mixed_external_vars_by_section_.at(op)) {
+      external_names.push_back(GetVarID(var));
+    }
+    std::sort(external_names.begin(), external_names.end());
+    std::vector<std::pair<std::string, std::string>> snapshots;
+    for (const auto &name : external_names) {
+      auto snapshot = name_supply_->FreshName("tl_mixed_entry_" + name, false);
+      snapshots.emplace_back(name, snapshot);
+      PrintIndent();
+      stream << snapshot << " = " << name << "\n";
+    }
     PrintIndent();
     stream << "with tl.mixed_kernel_section(\""
            << (is_vector_section ? "vector" : "cube") << "\"):\n";
     int section_scope = BeginScope();
     bool old_in_mixed_vector_section = in_mixed_vector_section_;
-    bool old_inside_mixed_section = inside_mixed_section_;
     in_mixed_vector_section_ = is_vector_section;
-    inside_mixed_section_ = true;
     PrintIndent();
     stream << "pto.init_core()\n";
     int active_aiv_scope = -1;
@@ -8352,10 +8510,12 @@ void CodeGenTileLangPTO::VisitStmt_(const SBlockNode *op) {
     if (active_aiv_scope != -1) {
       EndScope(active_aiv_scope);
     }
-    inside_mixed_section_ = old_inside_mixed_section;
     in_mixed_vector_section_ = old_in_mixed_vector_section;
     EndScope(section_scope);
-    RestoreMixedSectionVariables(op);
+    for (const auto &[name, snapshot] : snapshots) {
+      PrintIndent();
+      stream << name << " = " << snapshot << "\n";
+    }
     return;
   }
 
@@ -8387,7 +8547,8 @@ void CodeGenTileLangPTO::VisitStmt_(const SBlockNode *op) {
 
 void CodeGenTileLangPTO::VisitStmt_(const IfThenElseNode *op) {
   // Fold compile-time conditions; keep runtime control flow as native Python.
-  PrimExpr cond_simp = arith::Analyzer().Simplify(op->condition);
+  arith::Analyzer analyzer;
+  PrimExpr cond_simp = analyzer.Simplify(op->condition);
   if (const auto *imm = cond_simp.as<IntImmNode>()) {
     if (imm->value != 0) {
       PrintStmt_(op->then_case);
@@ -8397,6 +8558,24 @@ void CodeGenTileLangPTO::VisitStmt_(const IfThenElseNode *op) {
     return;
   }
 
+  // PTODSL rewrites each runtime if into Python context managers. Express a
+  // straight chain of guards as one short-circuit condition so it does not
+  // exhaust CPython's static block stack. Its BoolOp rewriter traces each RHS
+  // lazily, including guarded loads. Do not move statement-producing
+  // expressions or cross an else arm or any intervening work.
+  Stmt then_body = op->then_case;
+  std::vector<PrimExpr> guards{op->condition};
+  if (!op->else_case.defined()) {
+    while (const auto *inner = then_body.as<IfThenElseNode>()) {
+      if (inner->else_case.defined() ||
+          RequiresStatementControlFlow(inner->condition) ||
+          analyzer.Simplify(inner->condition).as<IntImmNode>()) {
+        break;
+      }
+      guards.push_back(inner->condition);
+      then_body = inner->then_case;
+    }
+  }
   int entry_pad_value_id = current_copy_pad_value_id_;
   DataType entry_pad_value_dtype = current_copy_pad_value_dtype_;
   CopyPadState symbolic_entry{
@@ -8404,15 +8583,17 @@ void CodeGenTileLangPTO::VisitStmt_(const IfThenElseNode *op) {
       false,
       entry_pad_value_dtype,
   };
-  CopyPadState symbolic_then =
-      AnalyzeCopyPadState(op->then_case, symbolic_entry);
+  CopyPadState symbolic_then = AnalyzeCopyPadState(then_body, symbolic_entry);
   CopyPadState symbolic_else = symbolic_entry;
   if (op->else_case.defined()) {
     symbolic_else = AnalyzeCopyPadState(op->else_case.value(), symbolic_entry);
   }
   bool needs_pad_merge = symbolic_then.CanMerge(symbolic_else);
 
-  std::string cond = PrintCondition(op->condition);
+  std::string cond = PrintCondition(guards.front());
+  for (size_t i = 1; i < guards.size(); ++i) {
+    cond += " and " + PrintCondition(guards[i]);
+  }
 
   auto set_reaching_pad_state = [&](int then_id, DataType then_dtype,
                                     int else_id, DataType else_dtype) {
@@ -8432,7 +8613,7 @@ void CodeGenTileLangPTO::VisitStmt_(const IfThenElseNode *op) {
   stream << "if " << cond << ":\n";
   int then_scope = BeginScope();
   const auto then_body_start = stream.tellp();
-  PrintStmt_(op->then_case);
+  PrintStmt_(then_body);
   int then_pad_value_id = current_copy_pad_value_id_;
   DataType then_pad_value_dtype = current_copy_pad_value_dtype_;
   int merged_pad_value_id = -1;
@@ -8757,7 +8938,7 @@ void CodeGenTileLangPTO::VisitStmt_(const BufferStoreNode *op) {
     std::string value = RemoveOutermostParentheses(PrintExpr_(op->value));
     PrintIndent();
     stream << LocalVarID(op->buffer->data.get()) << " = " << value << "\n";
-    EmitMixedEntrySnapshot(op->buffer->data.get());
+
     return;
   }
 
@@ -8776,7 +8957,6 @@ void CodeGenTileLangPTO::VisitStmt_(const BufferStoreNode *op) {
       std::string value = RemoveOutermostParentheses(PrintExpr_(op->value));
       PrintIndent();
       stream << LocalVarID(op->buffer->data.get()) << " = " << value << "\n";
-      EmitMixedEntrySnapshot(op->buffer->data.get());
       return;
     }
   }
@@ -8788,7 +8968,6 @@ void CodeGenTileLangPTO::VisitStmt_(const BufferStoreNode *op) {
       std::string value = RemoveOutermostParentheses(PrintExpr_(op->value));
       PrintIndent();
       stream << LocalVarID(op->buffer->data.get()) << " = " << value << "\n";
-      EmitMixedEntrySnapshot(op->buffer->data.get());
       return;
     }
     ICHECK_EQ(op->indices.size(), 1U)
@@ -8810,7 +8989,6 @@ void CodeGenTileLangPTO::VisitStmt_(const BufferStoreNode *op) {
     }
     PrintIndent();
     stream << vid << " = " << value << "\n";
-    EmitMixedEntrySnapshot(op->buffer->data.get());
     return;
   }
 

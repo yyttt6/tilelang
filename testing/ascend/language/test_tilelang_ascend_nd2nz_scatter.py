@@ -130,3 +130,15 @@ def test_nd2nz_scatter(sd, dd, inside_vf):
     input_cast = input_gm.to(dtype=dd)
     output_back = output_gm.view(COLS // frac_len, ROWS + 1, frac_len)[:, :-1, :].permute(1, 0, 2).reshape(ROWS, COLS)
     assert torch.equal(input_cast, output_back), f"sd={sd} dd={dd}"
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("dtype,cols,inside_vf", [(torch.bfloat16, 128, False), (torch.float16, 64, False), (torch.float32, 64, True)])
+def test_pto_nd2nz_scatter_vector_scope(dtype, cols, inside_vf):
+    program = nd2nz_scatter_test(dtype, dtype, ROWS, cols, inside_vf)
+    kernel = tilelang.compile(program, target="pto", out_idx=-1)
+    x = (torch.arange(ROWS * cols) % 127).to(dtype).reshape(ROWS, cols).npu()
+    out = kernel(x).cpu()
+    block = 32 // out.element_size()
+    restored = out.view(cols // block, ROWS + 1, block)[:, :-1, :].permute(1, 0, 2).reshape(ROWS, cols)
+    torch.testing.assert_close(restored, x.cpu(), rtol=0, atol=0)
