@@ -774,8 +774,25 @@ private:
     return value;
   }
 
+  static bool IsIndirectOutputCopy(const AttrStmt &marker) {
+    const auto *eval = marker->body.as<EvaluateNode>();
+    const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+    if (!call || !IsAscendCopyCall(call))
+      return false;
+    AscendCopy copy(call->args, call->annotations);
+    if (!IsSharedBuffer(copy->src) || !IsGlobalBuffer(copy->dst))
+      return false;
+    bool indirect = false;
+    for (const Range &axis : copy->dst_range)
+      PostOrderVisit(axis->min, [&](const ObjectRef &n) {
+        indirect |= n.as<BufferLoadNode>() != nullptr;
+      });
+    return indirect;
+  }
+
   Stmt RewriteList(const std::vector<std::shared_ptr<IRStructure>> &nodes,
-                   int forced_sid, bool conditional_parent = false) {
+                   int forced_sid, bool conditional_parent = false,
+                   bool uniform_parent = true) {
     Array<Stmt> result;
     for (const auto &node : nodes) {
       const TaskNode *task =
@@ -798,9 +815,15 @@ private:
         if (node->IsTask()) {
           AttrStmt marker = Downcast<AttrStmt>(task->stmt);
           auto metadata = task_metadata_detail::CopyTaskMetadata(marker->node);
+          metadata.erase("subcore_collective_scatter");
           if (project) {
             metadata.Set("subcore", Integer(p));
             metadata.Set("subcore_origin", Integer(origin));
+            // Both siblings reach the boundary outside this task's own guards.
+            // Preserve this fact before substituting sid and splitting loops.
+            if (count_ == 2 && forced_sid < 0 && uniform_parent &&
+                IsIndirectOutputCopy(marker))
+              metadata.Set("subcore_collective_scatter", Integer(1));
           }
           body = AttrStmt(metadata, marker->attr_key, marker->value,
                           marker->body, marker->span);
@@ -809,9 +832,13 @@ private:
           For loop = control->control;
           if (project)
             varying_.insert(loop->loop_var);
-          loop.CopyOnWrite()->body =
-              RewriteList(control->children, project ? p : -1,
-                          conditional_parent || node->HasConditions());
+          loop.CopyOnWrite()->body = RewriteList(
+              control->children, project ? p : -1,
+              conditional_parent || node->HasConditions(),
+              uniform_parent && !project && !control->BodyHasLoopBreak() &&
+                  !Varies(node->GetConditionGuard()) && !Varies(loop->min) &&
+                  !Varies(loop->extent) &&
+                  (!loop->step || !Varies(loop->step.value())));
           if (!project) {
             Map<String, Any> annotations;
             for (const auto &[key, value] : loop->annotations)

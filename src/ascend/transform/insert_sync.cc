@@ -277,6 +277,7 @@ struct SyncPoint {
   // Publication waits for an entry token seeded on its consumer lane. This
   // certifies that earlier channels on that lane were consumed before reuse.
   bool publication_waits_for_entry{false};
+  bool sibling_scatter = false;
 
   SyncPoint(DepEdge edge, DependencyKind dependency_kind, int num_versions,
             ControlNode *flag_loop)
@@ -480,6 +481,8 @@ public:
   }
 
   bool UsesFlag(const SyncPoint &sync_point) const {
+    if (sync_point.sibling_scatter)
+      return false; // Two collective rendezvous replace the directional flag.
     return IsCrossCore(sync_point) ||
            Src(sync_point).pipe != Dst(sync_point).pipe;
   }
@@ -1063,13 +1066,18 @@ public:
     buffer_aliases_ = buffer_alias_analyzer.GetAliases();
   }
 
-  void ValidateSyncPoints() const {
-    for (const SyncPoint &sync_point : sync_points_) {
+  void ValidateSyncPoints(bool paired_vector_launch) {
+    for (SyncPoint &sync_point : sync_points_) {
       const SyncInsertionSite &src = site_registry_.Src(sync_point);
       const SyncInsertionSite &dst = site_registry_.Dst(sync_point);
       if (src.core == dst.core || !IsVectorCore(src.core) ||
           !IsVectorCore(dst.core))
         continue;
+      if (paired_vector_launch &&
+          CanOrderSiblingScatter(src, dst, sync_point)) {
+        sync_point.sibling_scatter = true;
+        continue;
+      }
       LOG(FATAL)
           << "Ascend AutoSchedule does not support synchronization between "
              "AIV0 and AIV1: uncovered AIV"
@@ -1077,8 +1085,8 @@ public:
           << VectorSid(dst.core) << "." << dst.pipe
           << " dependency at logical distance " << sync_point.edge.distance
           << ". Use disjoint storage regions or an actual AIC data "
-             "dependency that orders these accesses; mode-1 flags and "
-             "AIC relay synchronization are not generated.";
+             "dependency that orders these accesses; these sites have no "
+             "proven balanced sibling rendezvous.";
     }
   }
 
@@ -1095,6 +1103,71 @@ public:
   const SyncActionPlan &Actions() const { return action_plan_; }
 
 private:
+  static bool CanOrderSiblingScatter(const SyncInsertionSite &src,
+                                     const SyncInsertionSite &dst,
+                                     const SyncPoint &point) {
+    auto *a = src.path_end;
+    auto *b = dst.path_end;
+    if (point.has_planned_actions || src.pipe != "MTE3" || dst.pipe != "MTE3" ||
+        !a->IsTask() || !b->IsTask() || a != src.path_begin ||
+        b != dst.path_begin || a->GetParent() != b->GetParent() ||
+        a->GetStage() != 0 || b->GetStage() != 0 || point.num_versions != 1 ||
+        point.dependency_kind != DependencyKind::kData ||
+        point.counter_channel ||
+        !((a->GetIndex() < b->GetIndex() && point.edge.distance == 0) ||
+          (b->GetIndex() < a->GetIndex() && point.edge.distance == 1)))
+      return false;
+    auto scatter_origin = [](IRStructure *node,
+                             CoreMask core) -> std::optional<int64_t> {
+      const auto *task = static_cast<const TaskNode *>(node);
+      if (task->GetCoreMask() != core ||
+          GetTaskSubcore(task->stmt) != VectorSid(core))
+        return std::nullopt;
+      auto marker = multi_buffer_detail::AsSemanticTask(task->stmt);
+      if (!marker)
+        return std::nullopt;
+      auto meta = task_metadata_detail::CopyTaskMetadata(marker.value()->node);
+      auto origin = meta.Get("subcore_origin");
+      if (!origin || !meta.count("subcore_collective_scatter"))
+        return std::nullopt;
+      return origin.value().cast<Integer>()->value;
+    };
+    auto first = scatter_origin(a, src.core);
+    if (!first || first != scatter_origin(b, dst.core))
+      return false;
+    size_t lo = std::min(a->GetIndex(), b->GetIndex());
+    size_t hi = std::max(a->GetIndex(), b->GetIndex());
+    if (lo + 1 == hi)
+      return true;
+    if (!a->GetParent() || !a->GetParent()->IsControl())
+      return false;
+    // Scalar address calculations may sit between the two scheduled copies.
+    // Keep their order. Do not introduce a wait across any intervening DMA,
+    // flag, Cube task, loop or externally visible side effect.
+    const auto &siblings = static_cast<ControlNode *>(a->GetParent())->children;
+    for (size_t i = lo + 1; i < hi; ++i) {
+      if (!siblings[i]->IsTask() || siblings[i]->GetStage() != 0)
+        return false;
+      auto *task = static_cast<TaskNode *>(siblings[i].get());
+      auto marker = multi_buffer_detail::AsSemanticTask(task->stmt);
+      if (!marker || (task->GetCoreMask() & kCoreCube) ||
+          !task->UsesOnlyPipe(ResourcePipe::kScalar))
+        return false;
+      const Stmt &body = marker.value()->body;
+      if (const auto *store = body.as<BufferStoreNode>()) {
+        if (store->buffer.scope() != "local.var" ||
+            SideEffect(store->value) > CallEffectKind::kReadState)
+          return false;
+      } else if (const auto *bind = body.as<BindNode>()) {
+        if (SideEffect(bind->value) > CallEffectKind::kReadState)
+          return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
   std::vector<size_t> ResolveLifetimeEndpoints(const Var &storage,
                                                TaskNode *task,
                                                bool at_beginning,
@@ -2711,6 +2784,20 @@ public:
       }
     }
 
+    if (std::any_of(sync_points_.begin(), sync_points_.end(),
+                    [](const SyncPoint &p) { return p.sibling_scatter; })) {
+      ICHECK(!cross_core_flag_reservation_.has_unbounded_id)
+          << "Cannot reserve sibling rendezvous flags alongside an unbounded "
+             "explicit flag";
+      int count = 0;
+      for (int id = kCrossCoreFlagLimit - 1; id >= 0 && count < 2; --id) {
+        if (cross_core_slots[0][id] || cross_core_slots[1][id])
+          continue;
+        sibling_flags_[count++] = id;
+        cross_core_slots[0][id] = cross_core_slots[1][id] = true;
+      }
+      ICHECK_EQ(count, 2) << "No free flag pair for an ordered sibling scatter";
+    }
     int explicit_cross_core_slots = std::count(cross_core_slots[0].begin(),
                                                cross_core_slots[0].end(), true);
     auto find_cross_core_range = [&](int width, int banks) {
@@ -2867,7 +2954,10 @@ public:
     return allocations_;
   }
 
+  const std::array<int, 2> &SiblingFlags() const { return sibling_flags_; }
+
 private:
+  std::array<int, 2> sibling_flags_{-1, -1};
   void GroupCounterChannels() {
     counter_channel_representative_.resize(sync_points_.size());
     std::map<CounterChannelKey, size_t> representatives;
@@ -3131,9 +3221,11 @@ public:
   SyncMaterializer(const SyncSiteRegistry &site_registry,
                    const std::vector<SyncPoint> &sync_points,
                    const std::vector<FlagAllocation> &allocations,
-                   const SyncActionPlan &actions)
+                   const SyncActionPlan &actions,
+                   std::array<int, 2> sibling_flags)
       : site_registry_(site_registry), sync_points_(sync_points),
-        allocations_(allocations), actions_(actions) {}
+        allocations_(allocations), actions_(actions),
+        sibling_flags_(sibling_flags) {}
 
   void Run(ScheduledTIR *scheduled) {
     InsertPlannedActions(scheduled);
@@ -3269,11 +3361,31 @@ private:
   }
 
   void InsertSyncPoints() {
+    std::set<IRStructure *> fenced;
     for (const SyncPoint &sync_point : sync_points_) {
       if (sync_point.has_planned_actions)
         continue;
       const SyncInsertionSite &src = site_registry_.Src(sync_point);
       const SyncInsertionSite &dst = site_registry_.Dst(sync_point);
+      if (sync_point.sibling_scatter) {
+        // Insert siblings of the guarded stores. Every lane signals and waits,
+        // including a lane whose store was skipped. The second barrier orders
+        // the next loop iteration with respect to the second writer.
+        for (auto *node : {src.path_end, dst.path_end}) {
+          if (!fenced.insert(node).second)
+            continue;
+          size_t first =
+              std::min(src.path_end->GetIndex(), dst.path_end->GetIndex());
+          int flag = sibling_flags_[node->GetIndex() != first];
+          ICHECK_GE(flag, 0);
+          auto id = IntImm(DataType::Int(32), flag);
+          InsertStatement(node, MakeAscendCrossCoreSetFlag(1, "PIPE_MTE3", id),
+                          false, kCoreVector);
+          InsertStatement(node, MakeAscendCrossCoreWaitFlag(1, "PIPE_MTE3", id),
+                          false, kCoreVector);
+        }
+        continue;
+      }
       PrimExpr producer_guard = src.GetGuard();
       PrimExpr consumer_guard = dst.GetGuard();
 
@@ -3375,6 +3487,7 @@ private:
   const std::vector<SyncPoint> &sync_points_;
   const std::vector<FlagAllocation> &allocations_;
   const SyncActionPlan &actions_;
+  std::array<int, 2> sibling_flags_;
 };
 
 // ============================================================================
@@ -3417,7 +3530,16 @@ SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
                         groups);
   scheduled_tir.metadata.root_conflict_hints = {};
   analyzer.Analyze(root);
-  analyzer.ValidateSyncPoints();
+  // Vector-only launches need not instantiate two subcores per logical block.
+  // Require a real mixed kernel before inserting a two-participant rendezvous.
+  bool paired_vector_launch =
+      num_aiv_subcores == 2 &&
+      std::any_of(tasks.begin(), tasks.end(), [](const TaskNode *task) {
+        return HasCore(task->GetCoreMask(), kCoreCube) &&
+               (task->UsesPipe(ResourcePipe::kCube) ||
+                task->UsesPipe(ResourcePipe::kFixpipe));
+      });
+  analyzer.ValidateSyncPoints(paired_vector_launch);
   scheduled_tir.metadata.buffer_aliases = analyzer.BufferAliases();
   scheduled_tir.metadata.has_buffer_aliases = true;
 
@@ -3428,7 +3550,8 @@ SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
                                cross_core_flag_reservation);
   flag_allocator.Plan();
   SyncMaterializer(analyzer.SiteRegistry(), analyzer.SyncPoints(),
-                   flag_allocator.Allocations(), analyzer.Actions())
+                   flag_allocator.Allocations(), analyzer.Actions(),
+                   flag_allocator.SiblingFlags())
       .Run(&scheduled_tir);
 
   return EncodeScheduledTIR(std::move(scheduled_tir));
