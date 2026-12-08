@@ -51,7 +51,13 @@ def tilelang_callback_pto_compile(code, target, pass_config=None):
     """Compile PTODSL source into a cached, executable CCE ELF."""
     from tilelang.cache.ascend_binary_cache import PTOBinaryCache
 
+    from tilelang.contrib.pto_device_library import source_import_digest
+
     pto_arch, pto_flags = pto_toolchain.resolve_pto_options()
+    toolchain = pto_toolchain.toolchain_stamp()
+    header_digest = source_import_digest(code, pass_config)
+    if header_digest is not None:
+        toolchain = {**toolchain, "device_imports": header_digest}
 
     compile_format = PTOBinaryCache.binary_format
     cache_key = PTOBinaryCache.make_key(
@@ -60,13 +66,13 @@ def tilelang_callback_pto_compile(code, target, pass_config=None):
         target_arch=pto_arch,
         compile_format=compile_format,
         options=[*pto_flags, *pto_toolchain.BISHENG_FATOBJ_LINK_FLAGS],
-        toolchain=pto_toolchain.toolchain_stamp(),
+        toolchain=toolchain,
     )
     cached_binary = PTOBinaryCache.load(cache_key, compile_format)
     if cached_binary is not None:
         return bytearray(cached_binary)
 
-    aibin = pto_toolchain.compile_ptodsl_to_aibin(code, pto_arch, pto_flags, verbose=env.get_default_verbose())
+    aibin = pto_toolchain.compile_ptodsl_to_aibin(code, pto_arch, pto_flags, verbose=env.get_default_verbose(), pass_configs=pass_config)
     PTOBinaryCache.save(cache_key, compile_format, aibin)
     return aibin
 

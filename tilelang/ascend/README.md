@@ -108,6 +108,17 @@ export TILELANG_EXECUTION_BACKEND=pto      # or: pto only (legacy Cython launche
 Cython launcher. It remains supported for compatibility, but new code should
 use `target="pto"`.
 
+Device-side C++ helpers supplied through `T.Kernel(prelude=...)` can be called
+as statements with `T.call_extern`. Use `T.address_of(buffer[index])` for
+pointer arguments so their element type and device address space reach the C++
+compiler. A namespaced Vector helper taking UB pointers can also come from a
+header supplied via `tl.device_compile_flags` (`-include`).
+
+These imports require a PTOAS build that accepts `--vpto-cube-link-bitcode` or
+`--vpto-vector-link-bitcode` for the core where the helper runs. Check the
+installed assembler with `ptoas --help`. The two execution backends share this
+link step and track included header contents in their caches.
+
 The following example implements the same GEMM with a fused ReLU epilogue as
 the [main README](../../README.md#quick-start), while using Huawei Ascend 950
 features such as SIMT vector programming and direct Cube-to-Vector data

@@ -32,7 +32,7 @@ def _set_cache_dirs(monkeypatch, tmp_path):
 
 
 def _fake_pto_compile(compile_calls):
-    def fake_compile_ptodsl_to_aibin(code, pto_arch, pto_flags, verbose=False):
+    def fake_compile_ptodsl_to_aibin(code, pto_arch, pto_flags, verbose=False, *, pass_configs=None):
         compile_calls.append((code, pto_arch, tuple(pto_flags)))
         # The artifact identifies the flags it was built with, so a hit can
         # be told apart from a fresh compile by its bytes.
@@ -87,6 +87,37 @@ def test_pto_binary_cache_hit_skips_toolchain(monkeypatch, tmp_path):
     for cache_file in cache_files:
         assert cache_file.read_bytes() in (bytes(first), bytes(third))
         assert (cache_file.parent / "metadata.json").is_file()
+
+
+def test_pto_binary_cache_tracks_device_import_headers_and_options(monkeypatch, tmp_path):
+    from tilelang.contrib import pto_device_library, pto_toolchain
+
+    _set_cache_dirs(monkeypatch, tmp_path)
+    compile_pto = _patch_callback(monkeypatch, [])
+    header = tmp_path / "value.h"
+    prelude = f'#include "{header}"'
+    source = f'tl.call_cpp_device("cube", "read_value", {prelude!r}, ())'
+    target = Target({"kind": "ascend", "keys": ["pto"]})
+    calls = []
+
+    def preprocess(options, text):
+        assert text == prelude
+        return header.read_text()
+
+    def build(code, arch, flags, verbose=False, *, pass_configs=None):
+        calls.append(list(pass_configs["tl.device_compile_flags"]))
+        return bytearray(header.read_bytes())
+
+    monkeypatch.setattr(pto_device_library, "_header_digest", preprocess)
+    monkeypatch.setattr(pto_toolchain, "compile_ptodsl_to_aibin", build)
+    config = {"tl.device_compile_flags": ["-DOFFSET=11"]}
+    header.write_text("3")
+    assert bytes(compile_pto(source, target, config)) == b"3"
+    assert bytes(compile_pto(source, target, config)) == b"3"
+    header.write_text("17")
+    assert bytes(compile_pto(source, target, config)) == b"17"
+    compile_pto(source, target, {"tl.device_compile_flags": ["-DOFFSET=5"]})
+    assert calls == [["-DOFFSET=11"], ["-DOFFSET=11"], ["-DOFFSET=5"]]
 
 
 @pytest.mark.parametrize("backend", ["tvm_ffi", "pto"])

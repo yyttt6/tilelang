@@ -149,6 +149,8 @@ private:
                          std::ostream &os); // NOLINT(*)
 
   std::string current_function_name_;
+  std::string cpp_prelude_;
+  void EmitPreludeCall_(const CallNode *call, const StringImmNode *symbol);
   bool inside_simtvf_body_{false};
   bool enable_fast_math_{false};
   // Outer local buffers referenced by a SIMT section. Var identity is the

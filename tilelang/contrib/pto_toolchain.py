@@ -118,13 +118,32 @@ def run_ptoas(
     pto_arch: str,
     pto_flags: list[str],
     verbose: bool = False,
+    *,
+    pass_configs=None,
+    compile_flags=None,
 ) -> None:
-    """Assemble the MLIR text into a device fat object."""
+    """Assemble the MLIR text and any traced C++ device imports into a fat object."""
+    manifest = Path(pto_path).with_suffix(".imports.json")
+    if manifest.is_file():
+        from tilelang.contrib.pto_device_library import compile_prelude_imports, compile_vector_imports
+
+        imports = json.loads(manifest.read_text(encoding="utf-8"))
+        pto_flags = list(pto_flags)
+        if imports["vector"]:
+            library = compile_vector_imports(imports["vector"], manifest.parent, pass_configs, compile_flags)
+            pto_flags.append(f"--vpto-vector-link-bitcode={library}")
+        pto_flags.extend(compile_prelude_imports(imports["preludes"], manifest.parent, pass_configs, compile_flags))
     command = ["ptoas", f"--pto-arch={pto_arch}", *pto_flags, str(pto_path), "-o", str(fatobj_path)]
     if verbose:
         print(f"PTO compile command: {' '.join(command)}")
     result = subprocess.run(command, text=True, capture_output=True)
     if result.returncode != 0:
+        if (
+            manifest.is_file()
+            and "link-bitcode" in result.stderr
+            and ("Unknown command line argument" in result.stderr or "unrecognized" in result.stderr)
+        ):
+            raise RuntimeError(f"PTO C++ device imports require a ptoas build with per-core bitcode linking.\n{result.stderr}")
         raise RuntimeError(f"PTO lowering failed.\nCommand: {' '.join(command)}\nstderr:\n{result.stderr}\nstdout:\n{result.stdout}")
 
 
@@ -224,6 +243,8 @@ def compile_ptodsl_to_aibin(
     pto_arch: str,
     pto_flags: list[str],
     verbose: bool = False,
+    *,
+    pass_configs=None,
 ) -> bytearray:
     """Compile one PTODSL module into an executable CCE ELF (aibin)."""
     if not ptodsl_source.strip():
@@ -240,7 +261,7 @@ def compile_ptodsl_to_aibin(
 
         kernel_names = parse_pto_kernel_names(ptodsl_source)
         compile_ptodsl_to_pto(ptodsl_source, kernel_names, source_path, pto_path, verbose)
-        run_ptoas(pto_path, fatobj_path, pto_arch, pto_flags, verbose)
+        run_ptoas(pto_path, fatobj_path, pto_arch, pto_flags, verbose, pass_configs=pass_configs)
         bisheng_fatobj_link(fatobj_path, so_path, verbose)
         return extract_aicore_binary(so_path)
     except Exception:

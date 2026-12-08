@@ -57,15 +57,27 @@ try:
             raise TypeError(f"PTODSL entry `{kernel_name}` is not a compilable PTO kernel handle")
         kernels.append(kernel)
 
+    has_imports = "tl.call_cpp_" in src_path.read_text(encoding="utf-8")
     if len(kernels) == 1:
-        pto_text = kernels[0].compile().mlir_text()
+        compiled = kernels[0].compile()
+        pto_text = compiled.mlir_text()
+        if has_imports:
+            traced = compiled.mlir_module()
     else:
         from ptodsl import pto
 
         merge_jit_modules = getattr(pto, "merge_jit_modules", None)
         if not callable(merge_jit_modules):
             raise RuntimeError("PTO multi-kernel JIT requires ptodsl.pto.merge_jit_modules from ptoas-vmi 0.1.4 or newer")
-        pto_text = str(merge_jit_modules(*kernels))
+        traced = merge_jit_modules(*kernels)
+        pto_text = str(traced)
+    if has_imports:
+        from tilelang.contrib.ptodsl.cpp_call import prelude_imports, vector_imports
+
+        imports = {"vector": vector_imports(traced), "preludes": prelude_imports(traced)}
+        out_path.with_suffix(".imports.json").write_text(json.dumps(imports), encoding="utf-8")
+    else:
+        out_path.with_suffix(".imports.json").unlink(missing_ok=True)
     out_path.write_text(pto_text, encoding="utf-8")
 except Exception:
     traceback.print_exc()

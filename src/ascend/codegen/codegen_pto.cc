@@ -698,7 +698,7 @@ void CheckAllReduceDtype(const CallNode *call) {
          "finalized result afterward.";
 }
 
-void ValidateKernelCapabilities(const PrimFunc &func) {
+void ValidateKernelCapabilities(const PrimFunc &func, bool has_cpp_prelude) {
   bool has_cube_block = false;
   bool has_vector_block = false;
   bool has_gemm_l1 = false;
@@ -709,12 +709,22 @@ void ValidateKernelCapabilities(const PrimFunc &func) {
   bool has_copy_pad_setter = false;
   bool has_l0c_to_ub_mte = false;
   bool has_supported_cube_mte = false;
+  bool has_cube_import = false;
   (void)0; // has_unsupported_cube_op removed: nd2nz ops are emitted below
 
   PostOrderVisit(func->body, [&](const ffi::ObjectRef &node) {
     if (const auto *block = node.as<SBlockNode>()) {
       if (block->name_hint == "CUBE") {
         has_cube_block = true;
+        if (has_cpp_prelude && !has_cube_import) {
+          PostOrderVisit(block->body, [&](const ffi::ObjectRef &child) {
+            const auto *stmt = child.as<EvaluateNode>();
+            const auto *call = stmt ? stmt->value.as<CallNode>() : nullptr;
+            if (call && call->op.same_as(builtin::call_extern()) &&
+                (call->dtype.is_void() || call->dtype.is_handle()))
+              has_cube_import = true;
+          });
+        }
       } else if (block->name_hint == "VECTOR") {
         has_vector_block = true;
       }
@@ -761,10 +771,10 @@ void ValidateKernelCapabilities(const PrimFunc &func) {
   });
 
   ICHECK(!has_cube_block || has_gemm_l1 || has_blockscaled_gemm_l1 ||
-         has_supported_cube_mte || has_mad)
+         has_supported_cube_mte || has_mad || has_cube_import)
       << "PTO codegen requires a supported Cube operation: GM->L1, L1 fill, "
          "L1->L0A/B, UB->L1, tl.ascend_gemm_l1, tl.ascend_blockscaled_gemm_l1, "
-         "tl.ascend_mad, or tl.ascend_mad_mx";
+         "tl.ascend_mad, tl.ascend_mad_mx, or an imported Cube routine";
   bool has_cube_path = has_cube_block || has_gemm_l1 ||
                        has_blockscaled_gemm_l1 || has_supported_cube_mte ||
                        has_l0c_to_ub_mte || has_mad;
@@ -1376,6 +1386,26 @@ static bool ContainsLoopBreak(const Stmt &stmt) {
   det(stmt);
   return det.found;
 }
+
+class CppPreludeCollector final : public StmtExprVisitor {
+public:
+  std::string Collect(const Stmt &body) {
+    VisitStmt(body);
+    return std::move(source_);
+  }
+
+private:
+  void VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == tirx::attr::pragma_import_c) {
+      const auto *source = op->value.as<StringImmNode>();
+      ICHECK(source) << "pragma_import_c expects a string-valued source";
+      if (!source->value.empty())
+        source_ += std::string(source->value) + "\n\n";
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+  std::string source_;
+};
 
 class SimtPersistentBufferCollector final : public StmtExprVisitor {
 public:
@@ -2269,10 +2299,11 @@ void CodeGenTileLangPTO::AddFunction(const GlobalVar &gvar,
   InitFuncState_(func);
   ResetFunctionState_();
   CollectVmiAllocations_(func->body);
+  cpp_prelude_ = CppPreludeCollector().Collect(func->body);
   name_supply_->ReserveName("pto");
   name_supply_->ReserveName("scalar");
   name_supply_->ReserveName("tl");
-  ValidateKernelCapabilities(func);
+  ValidateKernelCapabilities(func, !cpp_prelude_.empty());
   persistent_buffer_vars_ = SimtPersistentBufferCollector().Collect(func->body);
   hf32_mode_by_gemm_ = PTOHf32ModeAnalyzer::Analyze(func);
   n_direction_by_mad_ = PTOMmadDirectionAnalyzer::Analyze(func);
@@ -8664,9 +8695,108 @@ void CodeGenTileLangPTO::VisitStmt_(const IfThenElseNode *op) {
   }
 }
 
+void CodeGenTileLangPTO::EmitPreludeCall_(const CallNode *call,
+                                          const StringImmNode *symbol) {
+  const bool cube = current_function_is_mixed_ ? !in_mixed_vector_section_
+                                               : current_function_is_cube_;
+  std::ostringstream types, values;
+  for (size_t i = 1; i < call->args.size(); ++i) {
+    const PrimExpr &arg = call->args[i];
+    const auto *address = arg.as<CallNode>();
+    const auto *load = address && address->op.same_as(builtin::address_of()) &&
+                               address->args.size() == 1
+                           ? address->args[0].as<BufferLoadNode>()
+                           : nullptr;
+    if (!load) {
+      ICHECK(!arg.dtype().is_handle() && arg.dtype().is_scalar())
+          << "PTO C++ imports require scalars or typed buffer addresses, got "
+          << arg;
+      types << "\"" << arg.dtype() << "\", ";
+      values << ", tl.wrap_const(" << PrintExpr_(arg) << ", "
+             << ScalarType(arg.dtype()) << ")";
+      continue;
+    }
+    const std::string scope = ScopeOfBuffer(load->buffer.get());
+    std::string space;
+    if (scope.empty() || scope == "global")
+      space = "gm";
+    else if (IsBufferInScope(scope, "shared"))
+      space = "ub";
+    else if (IsBufferInScope(scope, "shared.l1"))
+      space = "mat";
+    else if (IsBufferInScope(scope, "shared.l0a"))
+      space = "left";
+    else if (IsBufferInScope(scope, "shared.l0b"))
+      space = "right";
+    else if (IsBufferInScope(scope, "shared.l0c"))
+      space = "acc";
+    else
+      LOG(FATAL) << "Unsupported PTO C++ import pointer scope " << scope;
+    ICHECK(load->dtype.is_scalar() && load->indices.size() == 1);
+    types << "\"" << space << ":" << load->dtype << "\", ";
+    if (space == "gm" || space == "ub") {
+      values << ", " << GetPointerExpr(load->buffer.get(), load->indices[0]);
+    } else {
+      // Cube allocations have a byte-address base. Add the authored element
+      // offset after casting so a nonzero base and offset are both preserved.
+      std::string base = "pto.castptr(" + GetVarID(load->buffer->data.get()) +
+                         ", " + PointerTypeName(load->dtype, space) + ")";
+      values << ", pto.addptr(" << base << ", " << PrintExpr_(load->indices[0])
+             << ")";
+    }
+  }
+  PrintIndent();
+  stream << "tl.call_cpp_device(" << std::quoted(cube ? "cube" : "vector")
+         << ", " << std::quoted(std::string(symbol->value)) << ", ";
+  PrintExpr_(StringImm(cpp_prelude_), stream);
+  stream << ", (" << types.str() << ")" << values.str() << ")\n";
+}
+
 void CodeGenTileLangPTO::VisitStmt_(const EvaluateNode *op) {
   if (is_const_int(op->value))
     return;
+  // A discarded external call may refer to a C++ helper supplied by a device
+  // header. Keep the UB element types through tracing for the vector ABI.
+  if (const auto *call = op->value.as<CallNode>();
+      call && call->op.same_as(builtin_call_extern_) && !call->args.empty() &&
+      (call->dtype.is_handle() || call->dtype.is_void())) {
+    const auto *symbol = call->args[0].as<StringImmNode>();
+    if (symbol && !cpp_prelude_.empty()) {
+      EmitPreludeCall_(call, symbol);
+      return;
+    }
+    if (symbol && call->args.size() > 1 &&
+        symbol->value.find("::") != std::string::npos &&
+        (!current_function_is_mixed_ ? !current_function_is_cube_
+                                     : in_mixed_vector_section_)) {
+      std::vector<std::string> types;
+      for (size_t i = 1; i < call->args.size(); ++i) {
+        const auto *ptr = call->args[i].as<CallNode>();
+        if (!ptr || !ptr->op.same_as(builtin::address_of()) ||
+            ptr->args.size() != 1)
+          break;
+        const auto *load = ptr->args[0].as<BufferLoadNode>();
+        if (!load || ScopeOfBuffer(load->buffer.get()) != "shared.dyn")
+          break;
+        std::ostringstream spelling;
+        spelling << load->dtype;
+        types.push_back(spelling.str());
+      }
+      if (types.size() + 1 == call->args.size()) {
+        std::ostringstream stmt;
+        stmt << "tl.call_cpp_vector(" << std::quoted(std::string(symbol->value))
+             << ", (";
+        for (const std::string &type : types)
+          stmt << std::quoted(type) << ", ";
+        stmt << ")";
+        for (size_t i = 1; i < call->args.size(); ++i)
+          stmt << ", " << PrintExpr_(call->args[i]);
+        PrintIndent();
+        stream << stmt.str() << ")\n";
+        return;
+      }
+    }
+  }
   if (const auto *call = op->value.as<CallNode>();
       call != nullptr && (call->op.same_as(tl::device_assert()) ||
                           call->op.same_as(tl::device_assert_with_msg()))) {

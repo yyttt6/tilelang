@@ -16,6 +16,7 @@ from .common import (
     logical_not,
     wrap_const,
 )
+from .cpp_call import call_cpp_device, call_cpp_vector
 from .dcache_bypass import (
     read_gm_bypass_dcache,
     write_gm_bypass_dcache,
@@ -51,6 +52,8 @@ from .simt import (
 from .sync import ascend_cross_core_set_flag, ascend_cross_core_wait_flag
 
 __all__ = [
+    "call_cpp_device",
+    "call_cpp_vector",
     "PhiloxRNG",
     "PTOBlockscaledGemmL1Template",
     "PTOGemmL1Template",

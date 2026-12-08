@@ -328,6 +328,12 @@ class KernelCache:
         }
         if toolchain is not None:
             key_data["toolchain"] = toolchain
+        if execution_backend == "pto" or (isinstance(target, Target) and target.kind.name == "ascend" and "pto" in target.keys):
+            from tilelang.contrib.pto_device_library import device_header_digest
+
+            header_digest = device_header_digest(pass_configs, compile_flags, func)
+            if header_digest is not None:
+                key_data["device_header_sha256"] = header_digest
         # Sort keys to ensure consistency
         key_string = json.dumps(key_data, sort_keys=True)
         # Use SHA256 to generate hash key

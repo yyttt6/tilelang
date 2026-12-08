@@ -131,9 +131,9 @@ toolchain_calls = []
 real_compile = pto_toolchain.compile_ptodsl_to_aibin
 
 
-def counting_compile(code, pto_arch, pto_flags, verbose=False):
+def counting_compile(code, pto_arch, pto_flags, verbose=False, **kwargs):
     toolchain_calls.append(code)
-    return real_compile(code, pto_arch, pto_flags, verbose=verbose)
+    return real_compile(code, pto_arch, pto_flags, verbose=verbose, **kwargs)
 
 
 pto_toolchain.compile_ptodsl_to_aibin = counting_compile
