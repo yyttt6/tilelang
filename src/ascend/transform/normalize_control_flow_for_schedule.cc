@@ -28,7 +28,10 @@
 #include <tvm/tirx/transform.h>
 
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "ascend/transform/auto_schedule/kernel_rewriter.h"
 #include "ascend/transform/auto_schedule/task_analysis.h"
@@ -41,15 +44,141 @@ using namespace tirx;
 using namespace ascend;
 using namespace ffi;
 
+namespace {
+// Recognize private scalar slots whose writes all store the same integer.
+// Pointer uses, aliases and uses inside opaque calls exclude a slot.
+class ConstantLocalSlots : public StmtExprVisitor {
+public:
+  struct Slot {
+    Buffer buffer;
+    PrimExpr value;
+  };
+  using Table = std::unordered_map<const VarNode *, Slot>;
+
+  static Table Collect(const SBlock &root) {
+    ConstantLocalSlots scan;
+    std::unordered_set<const VarNode *> allocated;
+    for (const Buffer &b : root->alloc_buffers) {
+      const auto *data = b->data.get();
+      if (!allocated.insert(data).second) {
+        scan.slots_.erase(data);
+      } else if (b.scope() == "local.var" && b->shape.size() == 1 &&
+                 is_one(b->shape[0]) && is_zero(b->elem_offset) &&
+                 b->dtype.is_scalar() &&
+                 (b->dtype.is_int() || b->dtype.is_uint())) {
+        scan.slots_.emplace(data, Slot{b, PrimExpr()});
+      }
+    }
+    if (!scan.slots_.empty()) {
+      for (const auto &match : root->match_buffers) {
+        scan.slots_.erase(match->source->buffer->data.get());
+        scan.slots_.erase(match->buffer->data.get());
+      }
+      for (const auto &region : root->writes)
+        scan.slots_.erase(region->buffer->data.get());
+      if (root->init.defined())
+        scan.VisitStmt(root->init.value());
+      scan.VisitStmt(root->body);
+    }
+    return std::move(scan.slots_);
+  }
+
+private:
+  Table slots_;
+  bool in_call_ = false;
+
+  void VisitExpr_(const VarNode *op) final { slots_.erase(op); }
+
+  void VisitExpr_(const CallNode *op) final {
+    bool saved = in_call_;
+    in_call_ = true;
+    StmtExprVisitor::VisitExpr_(op);
+    in_call_ = saved;
+  }
+
+  void VisitBufferUse(const Buffer &b) final {
+    auto it = slots_.find(b->data.get());
+    if (it != slots_.end() && (in_call_ || !it->second.buffer.same_as(b)))
+      slots_.erase(it);
+  }
+
+  void VisitBufferDef(const Buffer &b, bool alloc_data) final {
+    slots_.erase(b->data.get());
+    StmtExprVisitor::VisitBufferDef(b, alloc_data);
+  }
+
+  void VisitStmt_(const AttrStmtNode *op) final {
+    if (const auto *var = op->node.as<VarNode>())
+      slots_.erase(var);
+    if (const auto *buf = op->node.as<BufferNode>())
+      slots_.erase(buf->data.get());
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const SBlockNode *op) final {
+    for (const auto &match : op->match_buffers)
+      slots_.erase(match->source->buffer->data.get());
+    for (const auto &region : op->writes)
+      slots_.erase(region->buffer->data.get());
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    if (op->predicate.defined())
+      VisitExpr(op->predicate.value());
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    auto it = slots_.find(op->buffer->data.get());
+    if (it != slots_.end()) {
+      const auto *imm = op->value.as<IntImmNode>();
+      if (!it->second.buffer.same_as(op->buffer) || !imm ||
+          op->predicate.defined() || op->indices.size() != 1 ||
+          !is_zero(op->indices[0]) || imm->dtype != op->buffer->dtype ||
+          (it->second.value.defined() &&
+           it->second.value.as<IntImmNode>()->value != imm->value)) {
+        slots_.erase(it);
+      } else {
+        it->second.value = op->value;
+      }
+    }
+    if (op->predicate.defined())
+      VisitExpr(op->predicate.value());
+    StmtExprVisitor::VisitStmt_(op);
+  }
+};
+} // namespace
+
 class ControlFlowNormalizer : public StmtExprMutator {
 public:
-  static Stmt Rewrite(const Stmt &body) {
+  static Stmt Rewrite(const SBlock &root) {
     auto rewriter = ControlFlowNormalizer();
-    return rewriter(body);
+    rewriter.constants_ = ConstantLocalSlots::Collect(root);
+    return rewriter(root->body);
   }
 
 private:
   ControlFlowNormalizer() = default;
+  ConstantLocalSlots::Table constants_;
+  std::unordered_set<const VarNode *> initialized_;
+
+  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+    const auto *data = op->buffer->data.get();
+    if (initialized_.count(data) && !op->predicate.defined() &&
+        op->indices.size() == 1 && is_zero(op->indices[0]))
+      return constants_.at(data).value;
+    return StmtExprMutator::VisitExpr_(op);
+  }
+
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    // An attribute can introduce another thread or execution scope. Only
+    // stores inside that scope may establish a fact for its private slots.
+    auto outer = std::exchange(initialized_, {});
+    Stmt result = StmtExprMutator::VisitStmt_(op);
+    initialized_ = std::move(outer);
+    return result;
+  }
 
   // counter to generate unique name for each IfStmt
   int counter_ = 0;
@@ -157,8 +286,18 @@ private:
 
   Stmt VisitStmt_(const SeqStmtNode *op) final {
     Array<Stmt> seq;
+    std::vector<const VarNode *> introduced;
     for (auto stmt : op->seq) {
       auto new_stmt = VisitStmt(stmt);
+      // Only a direct, unconditional store dominates later siblings. Facts
+      // introduced in a loop or branch do not escape its statement sequence.
+      if (const auto *store = stmt.as<BufferStoreNode>()) {
+        const auto *data = store->buffer->data.get();
+        auto slot = constants_.find(data);
+        if (slot != constants_.end() && slot->second.value.defined() &&
+            initialized_.insert(data).second)
+          introduced.push_back(data);
+      }
       if (!new_stmt.defined())
         continue;
       if (auto seq_node = new_stmt.as<SeqStmtNode>()) {
@@ -167,6 +306,8 @@ private:
         seq.push_back(new_stmt);
       }
     }
+    for (const auto *data : introduced)
+      initialized_.erase(data);
     return SeqStmt(std::move(seq));
   }
 
@@ -226,7 +367,7 @@ tvm::transform::Pass NormalizeControlFlowForSchedule() {
         std::move(f), "NormalizeControlFlowForSchedule",
         [](const TilelangKernelContext &context) {
           SBlock root = context.root;
-          root.CopyOnWrite()->body = ControlFlowNormalizer::Rewrite(root->body);
+          root.CopyOnWrite()->body = ControlFlowNormalizer::Rewrite(root);
           return root;
         },
         /*require_kernel=*/false);
